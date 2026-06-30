@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Web PTT</title>
+    <meta http-equiv="Feature-Policy" content="microphone 'self'">
+    <style>
+        body {
+            font-family: 'Helvetica Neue', Arial, sans-serif;
+            background-color: #1e1e24;
+            color: #fff;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 280px; /* 埋め込みサイズに合わせて調整 */
+            margin: 0;
+            overflow: hidden;
+        }
+        .container {
+            text-align: center;
+            background: #2a2a35;
+            padding: 20px;
+            border-radius: 15px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+            width: 260px;
+        }
+        h1 { font-size: 18px; margin: 0 0 15px 0; color: #ff4b2b; }
+        
+        .ptt-button {
+            width: 120px;
+            height: 120px;
+            border-radius: 50%;
+            border: none;
+            background: linear-gradient(135deg, #ff416c, #ff4b2b);
+            color: white;
+            font-size: 15px;
+            font-weight: bold;
+            cursor: pointer;
+            outline: none;
+            box-shadow: 0 0 15px rgba(255, 65, 108, 0.4);
+            transition: transform 0.1s, box-shadow 0.1s;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        .ptt-button:active {
+            transform: scale(0.95);
+            background: linear-gradient(135deg, #11998e, #38ef7d);
+            box-shadow: 0 0 25px rgba(56, 239, 125, 0.6);
+        }
+        .status {
+            margin-top: 15px;
+            font-size: 13px;
+            color: #bbb;
+        }
+        .status span { font-weight: bold; color: #fff; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>PTT WALKIE-TALKIE</h1>
+    <button id="pttBtn" class="ptt-button">PUSH TO TALK</button>
+    <div class="status">状態: <span id="statusText">画面を一度クリックして準備</span></div>
+</div>
+
+<script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
+    import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+
+    // 💡 あなたのFirebaseプロジェクトの設定に必ず書き換えてください
+    const firebaseConfig = {
+        apiKey: "YOUR_API_KEY",
+        authDomain: "YOUR_AUTH_DOMAIN",
+        projectId: "YOUR_PROJECT_ID",
+        storageBucket: "YOUR_STORAGE_BUCKET",
+        messagingSenderId: "YOUR_MESSAGING_SENDER_ID",
+        appId: "YOUR_APP_ID"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const db = getFirestore(app);
+    const roomRef = doc(db, "transceiver", "room1");
+
+    let mediaRecorder;
+    let audioChunks = [];
+    let isInitialized = false;
+    const pttBtn = document.getElementById('pttBtn');
+    const statusText = document.getElementById('statusText');
+
+    // ブラウザの自動再生ブロック対策＆マイク初期化
+    async function initAudio() {
+        if (isInitialized) return;
+        statusText.innerText = "マイクを設定中...";
+        
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            mediaRecorder = new MediaRecorder(stream);
+
+            mediaRecorder.ondataavailable = event => {
+                audioChunks.push(event.data);
+            };
+
+            mediaRecorder.onstop = async () => {
+                const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                const reader = new FileReader();
+                reader.readAsDataURL(audioBlob);
+                reader.onloadend = async () => {
+                    const base64Audio = reader.result;
+                    statusText.innerText = "送信中...";
+                    await setDoc(roomRef, {
+                        audio: base64Audio,
+                        timestamp: Date.now()
+                    });
+                    statusText.innerText = "待機中";
+                };
+            };
+
+            isInitialized = true;
+            statusText.innerText = "待機中（通話可能）";
+            startListening(); // 受信監視を開始
+        } catch (err) {
+            console.error(err);
+            statusText.innerText = "エラー: マイクが許可されていません";
+        }
+    }
+
+    // イベントリスナーの登録（最初のクリックで初期化も兼ねる）
+    pttBtn.addEventListener('mousedown', async () => { await initAudio(); startTalking(); });
+    pttBtn.addEventListener('mouseup', stopTalking);
+    pttBtn.addEventListener('touchstart', async (e) => { e.preventDefault(); await initAudio(); startTalking(); });
+    pttBtn.addEventListener('touchend', stopTalking);
+
+    // Googleサイト全体のどこをクリックしても初期化できるようにする
+    document.body.addEventListener('click', initAudio);
+
+    function startTalking() {
+        if (!mediaRecorder || mediaRecorder.state === "recording") return;
+        audioChunks = [];
+        mediaRecorder.start();
+        statusText.innerText = "通話中...";
+    }
+
+    function stopTalking() {
+        if (!mediaRecorder || mediaRecorder.state === "inactive") return;
+        mediaRecorder.stop();
+    }
+
+    // 他の人の声を聴く（受信）
+    function startListening() {
+        let lastTimestamp = Date.now();
+        onSnapshot(roomRef, (doc) => {
+            const data = doc.data();
+            if (data && data.audio && data.timestamp > lastTimestamp) {
+                lastTimestamp = data.timestamp;
+                statusText.innerText = "受信中...";
+                
+                const audio = new Audio(data.audio);
+                audio.play().catch(e => console.log("再生ブロック回避:", e));
+                
+                audio.onended = () => {
+                    statusText.innerText = "待機中（通話可能）";
+                };
+            }
+        });
+    }
+</script>
+
+</body>
+</html>
